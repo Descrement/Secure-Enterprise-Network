@@ -19,8 +19,8 @@ Design and build a small enterprise network that connects a Head Office to a Bra
 
 **Technologies**
 
-- **Done:** `VLANs` `802.1Q trunking`
-- **In progress:** [`inter-VLAN routing`] [`DHCP relay`] [`NAT/PAT`] [`OSPF`] [`ACLs`] [`SSH`] [`port security`]
+- **Done:** `VLANs` `802.1Q trunking` `inter-VLAN routing` `NAT/PAT`
+- **In progress:** [`DHCP relay`] [`OSPF`] [`ACLs`] [`SSH`] [`port security`]
 
 ---
 
@@ -36,8 +36,8 @@ Design and build a small enterprise network that connects a Head Office to a Bra
 |:---:|---|:---:|
 | 1 | Hostnames, IP addresses, DNS lookup disabled | ✅ Done |
 | 2 | VLANs and access ports | ✅ Done |
-| 3 | Trunk and inter-VLAN routing | 🔄 In progress |
-| 4 | NAT/PAT on R1 | ⬜ Planned |
+| 3 | Trunk and inter-VLAN routing | ✅ Done |
+| 4 | NAT/PAT on R1 | ✅ Done |
 | 5 | DHCP and DNS with relay | ⬜ Planned |
 | 6 | OSPF | ⬜ Planned |
 | 7 | ACLs and hardening | ⬜ Planned |
@@ -140,7 +140,7 @@ ip route add default via 10.1.10.1
 - `ip route add default via` sets the default gateway (R1's VLAN 10 sub-interface).
 
 > [!NOTE]
-> These commands are lost when the node restarts. To keep them, put the same settings in the node's **Edit config** network file. Check with `ip a` and `ip route`.
+> These commands are lost when the node restarts. This image does not have `ifupdown` installed (`ifup: command not found`), so the file `/etc/network/interfaces` is not read. Run the three commands again after each start. Check with `ip a` and `ip route`.
 
 ![Server static IP](screenshots/07-ip-server.png)
 
@@ -265,9 +265,90 @@ write memory
 
 Full configs for each device are in [`configs/`](configs/).
 
-### Steps 4 to 7: planned
+### Step 4: NAT/PAT on R1
 
-- **Step 4:** [NAT/PAT on R1]
+> **Goal:** let every private subnet reach the internet through R1's single outside address (PAT).
+> Outside: R1 Gi0/0 (DHCP from NAT1). Inside: Gi0/1.10, Gi0/1.20, Gi0/1.99 and Gi0/2.
+
+<details>
+<summary><b>Outside interface</b> (R1 Gi0/0, address from NAT1)</summary>
+
+```
+enable
+configure terminal
+interface gigabitethernet 0/0
+ip address dhcp
+ip nat outside
+end
+write memory
+```
+
+- `ip address dhcp` gets the outside address from the NAT1 node.
+- `ip nat outside` marks Gi0/0 as the outside interface.
+- The DHCP lease also installs a default route. Check it with `show ip route`.
+
+![R1 outside interface](screenshots/09-nat-outside.png)
+
+</details>
+
+<details>
+<summary><b>ACL for the private networks</b></summary>
+
+```
+configure terminal
+access-list 10 permit 10.0.0.0 0.255.255.255
+```
+
+- This standard ACL matches every address that starts with 10, which covers all the VLAN subnets.
+- The wildcard mask `0.255.255.255` is the inverse of 255.0.0.0.
+- ACL 10 is used only inside the NAT rule. It is **not** applied to an interface.
+
+![ACL 10 for NAT](screenshots/11-nat-overload-acl.png)
+
+</details>
+
+<details>
+<summary><b>Inside interfaces and the PAT rule</b></summary>
+
+```
+configure terminal
+interface gigabitethernet 0/1.10
+ip nat inside
+interface gigabitethernet 0/1.20
+ip nat inside
+interface gigabitethernet 0/1.99
+ip nat inside
+interface gigabitethernet 0/2
+ip nat inside
+exit
+ip nat inside source list 10 interface gigabitethernet 0/0 overload
+end
+write memory
+```
+
+- `ip nat inside` marks each interface that traffic comes from. Every VLAN sub-interface and the WAN link to R2 need it.
+- `ip nat inside source list 10 interface gigabitethernet 0/0 overload` translates the addresses matched by ACL 10 to the Gi0/0 address.
+- `overload` is what turns NAT into PAT: many inside hosts share one outside address, using different port numbers.
+
+![Inside interfaces and the PAT rule](screenshots/10-nat-inside.png)
+
+</details>
+
+<details>
+<summary><b>Test</b></summary>
+
+From the Server, ping 8.8.8.8. Then check the translation on R1 with `show ip nat translations`.
+
+The output shows the Server's inside address (10.1.10.10) translated to R1's outside address (192.168.42.42) on its way to 8.8.8.8.
+
+![NAT translation on R1](screenshots/12-nat-translation-log.png)
+
+![Server reaching the internet](screenshots/13-server-to-internet.png)
+
+</details>
+
+### Steps 5 to 7: planned
+
 - **Step 5:** [DHCP and DNS with relay]
 - **Step 6:** [OSPF]
 - **Step 7:** [ACLs and hardening]
@@ -281,8 +362,9 @@ Full configs for each device are in [`configs/`](configs/).
 | VLANs and trunks | `show vlan brief`, `show interfaces trunk` | [todo] |
 | Interface status | `show ip interface brief` | [todo] |
 | Routing table | `show ip route` | [todo] |
-| NAT translations | `show ip nat translations` | [todo] |
-| Connectivity | Ping between sites and to the internet | [todo] |
+| NAT translations | `show ip nat translations` | [view](screenshots/12-nat-translation-log.png) |
+| Internet from the Server | `ping 8.8.8.8` | [view](screenshots/13-server-to-internet.png) |
+| Connectivity between sites | Ping between HQ and Branch | [todo] |
 
 ---
 
@@ -305,6 +387,24 @@ Full configs for each device are in [`configs/`](configs/).
 - **Symptom:** ping to 10.1.10.1 fails, and `show ip interface brief` on R1 shows Gi0/1 administratively down.
 - **Cause:** the router's trunk-facing interface was shut down and the VLAN 10 sub-interface did not exist yet.
 - **Fix:** run `no shutdown` on Gi0/1, then create `Gi0/1.10` with `encapsulation dot1Q 10` and the gateway address.
+
+### 4. Overlapping subnet on a sub-interface
+
+- **Symptom:** `ip address 10.1.10.1 255.255.255.0` on `Gi0/1.20` failed with `10.1.10.0 overlaps with GigabitEthernet0/1.10`.
+- **Cause:** the VLAN 10 gateway was typed on the VLAN 20 sub-interface, and a router will not accept the same subnet on two interfaces.
+- **Fix:** use the VLAN 20 gateway, `10.1.20.1`. The third number of each address matches its VLAN.
+
+### 5. Internet traffic blocked after applying the NAT ACL to an interface
+
+- **Symptom:** after running `ip access-group 10 out` on Gi0/0, internet traffic stopped.
+- **Cause:** NAT had already changed the source address to R1's outside address, which does not match `permit 10.0.0.0 0.255.255.255`, so the hidden deny at the end of the ACL dropped it.
+- **Fix:** remove the `ip access-group` line from Gi0/0. ACL 10 belongs in the NAT rule only.
+
+### 6. Server shows "Network is unreachable" after a restart
+
+- **Symptom:** `ping 8.8.8.8` fails with `ping: connect: Network is unreachable`.
+- **Cause:** the address and route were set with `ip` commands, which are lost on restart. Editing `/etc/network/interfaces` does not help because this image has no `ifupdown` (`ifup: command not found`).
+- **Fix:** run the three `ip` commands from Step 1 again after each start.
 
 ---
 
