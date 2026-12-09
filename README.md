@@ -14,13 +14,13 @@ Design and build a small enterprise network that connects a Head Office to a Bra
 |---|---|
 | **Sites** | Head Office (HQ) and Branch Office |
 | **VLANs** | 10 Server, 20 Staff, 30 Staff (Branch), 99 Management |
-| **Devices** | 2 routers (IOSv), 2 switches (IOSvL2), 1 Docker server, 1 admin PC, 4 PCs (VPCS) |
-| **Tools** | GNS3, Cisco IOSv 15.9(3)M6, Cisco IOSvL2 [version], VPCS, Docker |
+| **Devices** | 2 routers (IOSv), 2 switches (IOSvL2), 1 Ubuntu server VM, 1 admin PC, 4 PCs (VPCS) |
+| **Tools** | GNS3, VMware Workstation, Cisco IOSv 15.9(3)M6, Cisco IOSvL2 [version], VPCS, Ubuntu, dnsmasq |
 
 **Technologies**
 
-- **Done:** `VLANs` `802.1Q trunking` `inter-VLAN routing` `NAT/PAT`
-- **In progress:** [`DHCP relay`] [`OSPF`] [`ACLs`] [`SSH`] [`port security`]
+- **Done:** `VLANs` `802.1Q trunking` `inter-VLAN routing` `NAT/PAT` `DHCP server` `DNS server` `DHCP relay (HQ)`
+- **In progress:** [`OSPF`] [`ACLs`] [`SSH`] [`port security`]
 
 ---
 
@@ -38,9 +38,11 @@ Design and build a small enterprise network that connects a Head Office to a Bra
 | 2 | VLANs and access ports | ✅ Done |
 | 3 | Trunk and inter-VLAN routing | ✅ Done |
 | 4 | NAT/PAT on R1 | ✅ Done |
-| 5 | DHCP and DNS with relay | ⬜ Planned |
+| 5 | Server, DHCP and DNS with relay | ✅ HQ done |
 | 6 | OSPF | ⬜ Planned |
 | 7 | ACLs and hardening | ⬜ Planned |
+
+The Branch (VLAN 30) gets its DHCP pool and relay after R2, SW2 and OSPF are working.
 
 ---
 
@@ -63,7 +65,7 @@ Design and build a small enterprise network that connects a Head Office to a Bra
 | R1 | Gi0/0 | DHCP | - | - | Outside (NAT1) |
 | R1 | Gi0/1 | no IP | - | - | 802.1Q trunk to SW1 (VLAN 10, 20, 99) |
 | R1 | Gi0/1.10 | 10.1.10.1 | /24 | - | VLAN 10 gateway |
-| R1 | Gi0/1.20 | 10.1.20.1 | /24 | - | VLAN 20 gateway |
+| R1 | Gi0/1.20 | 10.1.20.1 | /24 | - | VLAN 20 gateway, DHCP relay |
 | R1 | Gi0/1.99 | 10.1.99.1 | /24 | - | VLAN 99 gateway |
 | R1 | Gi0/2 | 10.0.0.1 | /30 | - | WAN to R2 |
 | R2 | Gi0/2 | 10.0.0.2 | /30 | - | WAN to R1 |
@@ -72,7 +74,7 @@ Design and build a small enterprise network that connects a Head Office to a Bra
 | R2 | Gi0/0.99 | 10.2.99.1 | /24 | - | VLAN 99 gateway |
 | SW1 | Vlan99 | 10.1.99.2 | /24 | 10.1.99.1 | Management |
 | SW2 | Vlan99 | 10.2.99.2 | /24 | 10.2.99.1 | Management |
-| Server | eth0 | 10.1.10.10 | /24 | 10.1.10.1 | DHCP and DNS |
+| Server | ens33 | 10.1.10.10 | /24 | 10.1.10.1 | Ubuntu VM: DHCP and DNS (dnsmasq) |
 | Admin | e0 | 10.1.99.10 | /24 | 10.1.99.1 | Management PC |
 | PC1-PC4 | e0 | DHCP | - | From DHCP | Addresses from the Server |
 
@@ -123,26 +125,6 @@ exit
 - `exit` returns to global configuration mode.
 
 ![R1 Gi0/2 address](screenshots/02-ip-address.png)
-
-</details>
-
-<details>
-<summary><b>Static IP for the Server</b> (Docker/Ubuntu node, so it uses Linux commands, not IOS)</summary>
-
-```
-ip addr add 10.1.10.10/24 dev eth0
-ip link set eth0 up
-ip route add default via 10.1.10.1
-```
-
-- `ip addr add` assigns the address and prefix to `eth0`. Write `10.1.10.10/24` with no space before `/24`, and name the interface with `dev eth0`.
-- `ip link set eth0 up` brings the interface up.
-- `ip route add default via` sets the default gateway (R1's VLAN 10 sub-interface).
-
-> [!NOTE]
-> These commands are lost when the node restarts. This image does not have `ifupdown` installed (`ifup: command not found`), so the file `/etc/network/interfaces` is not read. Run the three commands again after each start. Check with `ip a` and `ip route`.
-
-![Server static IP](screenshots/07-ip-server.png)
 
 </details>
 
@@ -341,15 +323,129 @@ From the Server, ping 8.8.8.8. Then check the translation on R1 with `show ip na
 
 The output shows the Server's inside address (10.1.10.10) translated to R1's outside address (192.168.42.42) on its way to 8.8.8.8.
 
+> [!NOTE]
+> This test was run when the Server was still a Docker node. It was replaced by an Ubuntu VM in Step 5.
+
 ![NAT translation on R1](screenshots/12-nat-translation-log.png)
 
 ![Server reaching the internet](screenshots/13-server-to-internet.png)
 
 </details>
 
-### Steps 5 to 7: planned
+### Step 5: Server, DHCP and DNS with relay
 
-- **Step 5:** [DHCP and DNS with relay]
+> **Goal:** run the Server as an Ubuntu VM that keeps its settings, and let it give HQ clients an address (DHCP) and names (DNS). R1 relays the DHCP requests from VLAN 20.
+> The Server replaces the first Docker node, which lost its network settings every time it restarted (see Troubleshooting).
+
+<details>
+<summary><b>Create the Server VM and connect it to SW1</b></summary>
+
+1. Install Ubuntu in VMware Workstation, then power the VM off.
+2. In GNS3, set the path to `vmrun.exe` under Preferences, VMware.
+3. Add the VM as a VMware VM template on the local server, with 1 network adapter.
+4. Drag it into the topology and cable its adapter to SW1 Gi0/1, the access port in VLAN 10.
+5. Start it from GNS3.
+
+> [!NOTE]
+> GNS3 assigns a free host-only VMnet to the adapter by itself. [Keep this section if you used a VMware VM node. If you used a Cloud node, describe that instead.]
+
+</details>
+
+<details>
+<summary><b>Static IP and dnsmasq</b></summary>
+
+Give the Server a fixed address in Ubuntu's network settings, so it survives restarts:
+
+- Address: `10.1.10.10/24`
+- Gateway: `10.1.10.1` (R1 Gi0/1.10)
+- DNS: `8.8.8.8` until dnsmasq is running
+
+Check it, then install dnsmasq, which does DHCP and DNS in one package:
+
+```
+ip a
+ip route
+ping 10.1.10.1
+ping 8.8.8.8
+sudo apt update
+sudo apt install dnsmasq
+```
+
+</details>
+
+<details>
+<summary><b>DHCP and DNS configuration</b> (<code>/etc/dnsmasq.conf</code>)</summary>
+
+```
+listen-address=10.1.10.10
+bind-interfaces
+server=8.8.8.8
+dhcp-range=set:vlan20,10.1.20.10,10.1.20.150,255.255.255.0,12h
+dhcp-option=tag:vlan20,option:router,10.1.20.1
+dhcp-option=tag:vlan20,option:dns-server,10.1.10.10
+log-dhcp
+```
+
+- `listen-address` and `bind-interfaces` make dnsmasq listen only on the Server's own address, so it does not clash with Ubuntu's built-in resolver.
+- `server=8.8.8.8` is the upstream DNS server for names the Server does not know.
+- `dhcp-range` hands out 10.1.20.10 to 10.1.20.150 for 12 hours and tags the range `vlan20`. The gateway (.1) stays outside the range.
+- The two `dhcp-option` lines give VLAN 20 clients their gateway (R1 Gi0/1.20) and DNS server (the Server).
+- `log-dhcp` writes every DHCP step to the log.
+
+After editing, check the syntax and restart the service:
+
+```
+dnsmasq --test
+sudo systemctl restart dnsmasq
+systemctl status dnsmasq
+```
+
+![dnsmasq configuration](screenshots/17-dhcp-config.png)
+
+</details>
+
+<details>
+<summary><b>DHCP relay on R1</b></summary>
+
+```
+enable
+configure terminal
+interface gigabitethernet 0/1.20
+ip helper-address 10.1.10.10
+end
+write memory
+```
+
+- Routers do not forward DHCP broadcasts. `ip helper-address` makes R1 forward the requests from VLAN 20 to the Server as unicast.
+- Only VLAN 20 needs it. VLAN 10 and VLAN 99 use static addresses, and VLAN 30 gets its own relay on R2 later.
+
+Check that R1 can reach the Server from the VLAN 20 side, so the replies can find their way back:
+
+```
+ping 10.1.10.10 source gigabitethernet 0/1.20
+```
+
+![R1 pings the Server from VLAN 20](screenshots/15-ping-server-from-R1.png)
+
+</details>
+
+<details>
+<summary><b>Test</b></summary>
+
+1. On the Server, follow the log with `journalctl -u dnsmasq -f`.
+2. On PC1, run `ip dhcp`.
+3. The log shows the four DHCP steps: DISCOVER, OFFER, REQUEST and ACK. PC1 received 10.1.20.107 with gateway 10.1.20.1 and DNS server 10.1.10.10.
+
+![DHCP exchange in the dnsmasq log](screenshots/18-dnsmasq-log.png)
+
+4. On the Server, check that names resolve and the internet is reachable:
+
+![Server resolves google.com and reaches 8.8.8.8](screenshots/14-verif-dns.png)
+
+</details>
+
+### Steps 6 and 7: planned
+
 - **Step 6:** [OSPF]
 - **Step 7:** [ACLs and hardening]
 
@@ -363,7 +459,9 @@ The output shows the Server's inside address (10.1.10.10) translated to R1's out
 | Interface status | `show ip interface brief` | [todo] |
 | Routing table | `show ip route` | [todo] |
 | NAT translations | `show ip nat translations` | [view](screenshots/12-nat-translation-log.png) |
-| Internet from the Server | `ping 8.8.8.8` | [view](screenshots/13-server-to-internet.png) |
+| Relay path to the Server | `ping 10.1.10.10 source gigabitethernet 0/1.20` | [view](screenshots/15-ping-server-from-R1.png) |
+| DHCP lease for PC1 | `journalctl -u dnsmasq -f` | [view](screenshots/18-dnsmasq-log.png) |
+| DNS and internet from the Server | `ping google.com`, `ping 8.8.8.8` | [view](screenshots/14-verif-dns.png) |
 | Connectivity between sites | Ping between HQ and Branch | [todo] |
 
 ---
@@ -376,7 +474,7 @@ The output shows the Server's inside address (10.1.10.10) translated to R1's out
 - **Cause:** the trunk encapsulation was still `auto`, so the switch would not accept trunk mode.
 - **Fix:** set `switchport trunk encapsulation dot1q` first, then `switchport mode trunk`.
 
-### 2. Server IP command errors
+### 2. Server IP command errors (first Docker Server)
 
 - **Symptom:** `ip addr add` failed with `either "local" is duplicate, or "/24" is garbage`, and then `"dev" argument is required`.
 - **Cause:** a space before `/24`, and no interface name in the command.
@@ -400,11 +498,17 @@ The output shows the Server's inside address (10.1.10.10) translated to R1's out
 - **Cause:** NAT had already changed the source address to R1's outside address, which does not match `permit 10.0.0.0 0.255.255.255`, so the hidden deny at the end of the ACL dropped it.
 - **Fix:** remove the `ip access-group` line from Gi0/0. ACL 10 belongs in the NAT rule only.
 
-### 6. Server shows "Network is unreachable" after a restart
+### 6. Docker Server loses its network settings after a restart
 
-- **Symptom:** `ping 8.8.8.8` fails with `ping: connect: Network is unreachable`.
-- **Cause:** the address and route were set with `ip` commands, which are lost on restart. Editing `/etc/network/interfaces` does not help because this image has no `ifupdown` (`ifup: command not found`).
-- **Fix:** run the three `ip` commands from Step 1 again after each start.
+- **Symptom:** `ping 8.8.8.8` fails with `ping: connect: Network is unreachable` after the Server node restarts.
+- **Cause:** addresses set with `ip` commands are lost on restart, and the image has no `ifupdown` (`ifup: command not found`), so `/etc/network/interfaces` was not read.
+- **Fix:** replaced the Docker node with an Ubuntu VM in VMware (Step 5), whose network settings are saved.
+
+### 7. Error message when dnsmasq starts
+
+- **Symptom:** the log shows `Failed to set DNS configuration: Unit dbus-org.freedesktop.network1.service not found`.
+- **Cause:** a helper script (`resolvconf`) tries to register dnsmasq as the DNS server through systemd-networkd, which is not running on this VM.
+- **Fix:** none needed. `systemctl status dnsmasq` shows the service running, and DNS and DHCP work.
 
 ---
 
