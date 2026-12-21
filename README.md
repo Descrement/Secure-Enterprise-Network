@@ -19,8 +19,8 @@ Design and build a small enterprise network that connects a Head Office to a Bra
 
 **Technologies**
 
-- **Done:** `VLANs` `802.1Q trunking` `inter-VLAN routing` `NAT/PAT` `DHCP server` `DNS server` `DHCP relay (HQ and Branch)` `OSPF`
-- **In progress:** [`ACLs`] [`SSH`] [`port security`]
+- **Done:** `VLANs` `802.1Q trunking` `inter-VLAN routing` `NAT/PAT` `DHCP server` `DNS server` `DHCP relay (HQ and Branch)` `OSPF` `ACLs`
+- **In progress:** [`SSH`] [`port security`]
 
 ---
 
@@ -41,9 +41,9 @@ Design and build a small enterprise network that connects a Head Office to a Bra
 | 5 | Server, DHCP and DNS with relay (HQ) | ✅ Done |
 | 6 | Loopbacks and OSPF | ✅ Done |
 | 7 | DHCP and relay for the Branch | ✅ Done |
-| 8 | ACLs and hardening | ⬜ Planned |
+| 8 | ACLs and hardening | 🔄 In progress |
 
-Still to add: a ping between the two sites and the NAT translation for a Branch address.
+Step 8: the ACLs and the router login restriction are done. SSH, passwords and port security are still to add, along with a ping between the two sites and the NAT translation for a Branch address.
 
 ---
 
@@ -618,9 +618,133 @@ On PC3, run `ip dhcp`. The relay on R2 carries the request across the WAN link t
 
 </details>
 
-### Step 8: planned
+### Step 8: ACLs and hardening
 
-- **Step 8:** [ACLs and hardening]
+> **Goal:** control what each VLAN can reach, and limit who can log in to the routers.
+> The ACLs are named extended ACLs, applied **inbound** on the Staff VLAN sub-interfaces, where the traffic enters the router. ACL 10 stays reserved for NAT.
+
+<details>
+<summary><b>Security policy</b></summary>
+
+| Who | Allowed | Blocked |
+|---|---|---|
+| **Staff** (VLAN 20 at HQ, VLAN 30 at the Branch) | DHCP, DNS to the Server, the internet, and the other site's Staff VLAN | The Server VLAN (except DNS) and both Management VLANs |
+| **Admin** (VLAN 99) | Everything | Nothing |
+| **Server** (VLAN 10) | Replies and its own internet access | Nothing extra |
+| **Router login** (vty lines) | Hosts in the two Management VLANs | Everything else |
+
+No ACL is applied on the Server and Management VLAN sub-interfaces, so Admin and the Server are not filtered.
+
+</details>
+
+<details>
+<summary><b>ACL for HQ Staff</b> (R1, VLAN 20)</summary>
+
+```
+enable
+configure terminal
+ip access-list extended ACL_VLAN20_IN
+permit udp any any eq bootps
+permit udp 10.1.20.0 0.0.0.255 host 10.1.10.10 eq domain
+permit tcp 10.1.20.0 0.0.0.255 host 10.1.10.10 eq domain
+deny ip 10.1.20.0 0.0.0.255 10.1.10.0 0.0.0.255 log
+deny ip 10.1.20.0 0.0.0.255 10.1.99.0 0.0.0.255 log
+deny ip 10.1.20.0 0.0.0.255 10.2.99.0 0.0.0.255 log
+permit ip 10.1.20.0 0.0.0.255 any
+exit
+interface gigabitethernet 0/1.20
+ip access-group ACL_VLAN20_IN in
+end
+write memory
+```
+
+- An ACL is read from top to bottom and the first match wins. A hidden deny at the end drops anything that matches no line.
+- `permit udp any any eq bootps` lets DHCP requests through. Clients send them before they have an address, so this line must come first.
+- The two `eq domain` lines allow DNS to the Server only, over UDP and TCP.
+- The three `deny` lines block the Server VLAN and both Management VLANs. `log` records each hit.
+- `permit ip ... any` allows everything else: the internet through NAT, and the other Staff VLAN.
+- `ip access-group ... in` filters the traffic as it enters R1 from VLAN 20.
+
+![ACLs on R1](screenshots/32-acl-R1.png)
+
+</details>
+
+<details>
+<summary><b>ACL for Branch Staff</b> (R2, VLAN 30)</summary>
+
+```
+enable
+configure terminal
+ip access-list extended ACL_VLAN30_IN
+permit udp any any eq bootps
+permit udp 10.2.30.0 0.0.0.255 host 10.1.10.10 eq domain
+permit tcp 10.2.30.0 0.0.0.255 host 10.1.10.10 eq domain
+deny ip 10.2.30.0 0.0.0.255 10.1.10.0 0.0.0.255 log
+deny ip 10.2.30.0 0.0.0.255 10.1.99.0 0.0.0.255 log
+deny ip 10.2.30.0 0.0.0.255 10.2.99.0 0.0.0.255 log
+permit ip 10.2.30.0 0.0.0.255 any
+exit
+interface gigabitethernet 0/0.30
+ip access-group ACL_VLAN30_IN in
+end
+write memory
+```
+
+This is the same policy as HQ, with the Branch subnet as the source. It is applied inbound on the VLAN 30 sub-interface of R2.
+
+![ACLs on R2](screenshots/33-acl-R2.png)
+
+</details>
+
+<details>
+<summary><b>Restrict router login to the Management VLANs</b> (R1 and R2)</summary>
+
+```
+enable
+configure terminal
+ip access-list standard ACL_VTY_ADMIN
+permit 10.1.99.0 0.0.0.255
+permit 10.2.99.0 0.0.0.255
+deny any log
+exit
+line vty 0 4
+access-class ACL_VTY_ADMIN in
+end
+write memory
+```
+
+- `access-class` applies the ACL to the remote login lines, so only hosts in the two Management VLANs can open a session. The console is not affected.
+- The same ACL is used on both routers.
+
+Where the ACLs are applied on each router (`show running-config | include interface|line vty|access-group|access-class`):
+
+![ACLs applied on R1](screenshots/34-running-R1.png)
+
+![ACLs applied on R2](screenshots/35-running-R2.png)
+
+</details>
+
+<details>
+<summary><b>Test the policy</b></summary>
+
+From PC1 (HQ Staff) and PC3 (Branch Staff):
+
+- `ping google.com` works, so DNS and the internet are allowed.
+- Pings to the Server (10.1.10.10) and to both Management gateways (10.1.99.1 and 10.2.99.1) are blocked. Some replies show `Communication administratively prohibited`, and others show a timeout, because the router limits how often it sends that message. The traffic is blocked either way.
+
+![Policy test from PC1](screenshots/36-acl-test-PC1.png)
+
+![Policy test from PC3](screenshots/37-acl-test-pc3.png)
+
+The hit counters (`show access-lists`) show which line matched. DHCP and DNS lines have matches, and each `deny` line has matches after the blocked pings.
+
+![ACL hit counters on R1](screenshots/38-log-acl-R1.png)
+
+![ACL hit counters on R2](screenshots/39-log-acl-R2.png)
+
+</details>
+
+### Step 8, continued: [SSH, passwords and port security]
 
 ---
 
@@ -641,6 +765,10 @@ On PC3, run `ip dhcp`. The relay on R2 carries the request across the WAN link t
 | Branch to the internet and DNS | `ping 8.8.8.8`, `ping google.com` from PC3 | [view](screenshots/31-pc3-test-dns-dhcp.png) |
 | NAT translation for a Branch address | `show ip nat translations` on R1 | [todo] |
 | Connectivity between sites | Ping between HQ and Branch, `traceroute` | [todo] |
+| Staff blocked from the Server and Management VLANs | `ping` from PC1 and PC3 | [PC1](screenshots/36-acl-test-PC1.png) · [PC3](screenshots/37-acl-test-pc3.png) |
+| ACL hit counters | `show access-lists` | [R1](screenshots/38-log-acl-R1.png) · [R2](screenshots/39-log-acl-R2.png) |
+| Where the ACLs are applied | `show running-config \| include interface\|line vty\|access-group\|access-class` | [R1](screenshots/34-running-R1.png) · [R2](screenshots/35-running-R2.png) |
+| Admin can still reach everything | `ping` from Admin | [todo] |
 
 ---
 
